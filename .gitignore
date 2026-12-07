@@ -1,0 +1,29 @@
+# ── Android / Gradle ──
+.gradle
+.kotlin
+/build
+/app/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+*.iml
+.idea/
+*.apk
+*.aab
+*.hprof
+
+# ── Python 工具 ──
+__pycache__/
+*.pyc
+
+# ── 本地实验产物与备份（不入库）──
+_backup_*/
+_build_check_*/
+
+# ── 内部交接文档（不上传）──
+HANDOFF.md
+BUILD_REQUEST.md
+
+# ── 系统杂项 ──
+.DS_Store

@@ -1,0 +1,38 @@
+<resources>
+    <string name="app_name">CRC_test</string>
+
+    <!-- ── 反作弊检测弹窗文案 ──
+         注意：「封号」仅为靶场占位文案，不做任何真实封禁动作；
+         实际处置是 killProcess(自己)。改文案只需改这里。 -->
+
+    <string name="cheat_title_trace">检测到作弊行为</string>
+    <string name="cheat_title_suspend">检测到作弊行为</string>
+    <string name="cheat_title_crc">检测到作弊行为</string>
+
+    <string name="cheat_body_header">反作弊系统已拦截本次会话。</string>
+    <string name="cheat_body_reason">封号原因：</string>
+
+    <string name="reason_ptrace">检测到外部调试器/注入器附加到本进程（ptrace）。</string>
+    <string name="reason_suspended">检测到本进程被挂起/冻结（外部暂停后修改内存）。</string>
+    <string name="reason_crc">检测到游戏代码段被篡改（CRC 校验失败）。</string>
+    <string name="reason_unknown">检测到未知的异常调试行为。</string>
+    <string name="reason_search">检测到内存搜索：缺页诱饵被读取。</string>
+    <string name="reason_data">检测到游戏数值被篡改（子弹字段校验失败）。</string>
+    <string name="reason_heartbeat">检测到反作弊心跳异常（心跳停止或任务未调度）。</string>
+    <string name="reason_watchdog">检测到看门狗异常（状态被篡改或心跳超时）。</string>
+    <string name="reason_timing">检测到关键函数耗时异常（疑似被单步/插桩）。</string>
+    <string name="reason_cross">Java 与 native 互校失败（某一侧被篡改）。</string>
+    <string name="reason_stack">检测到调用栈中出现匿名可执行地址（注入代码）。</string>
+    <string name="reason_java">检测到 Java 层结论异常（与实际状态不符或已停止上报）。</string>
+    <string name="reason_relro">检测到 GOT/RELRO 段被篡改（数据指针劫持式注入）。</string>
+    <string name="reason_art">检测到 Java 方法被篡改（ArtMethod 入口被替换成外部代码）。</string>
+    <string name="reason_auto">检测到自动操作（脚本/连点器）：操作间隔过于规律，或补弹紧跟射击。</string>
+    <string name="reason_origin">检测到游戏函数被直接调用：调用栈里没有界面点击这一层。</string>
+    <string name="reason_maps">检测到注入痕迹：进程里出现新的可执行映射（远程加载的模块 / 私有目录动态库 / 匿名 RWX 页）。</string>
+    <string name="reason_anon_page">检测到新增的匿名可执行页（疑似 trampoline / JIT / shellcode）。</string>
+    <string name="reason_tracer_pid">附加者 PID：%1$d</string>
+    <string name="reason_pause_ms">最大未调度时长：%1$d 毫秒</string>
+
+    <string name="cheat_body_punish">处置结果：账号永久封禁（占位文案，仅用于靶场演示）。\n\n本进程将立即结束。</string>
+    <string name="cheat_ok">我知道了</string>
+</resources>
