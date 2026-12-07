@@ -19,6 +19,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "CRC_test"
+rootProject.name = "android-anticheat-arena"
 include(":app")
  
