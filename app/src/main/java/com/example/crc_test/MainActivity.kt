@@ -94,6 +94,7 @@ class MainActivity : AppCompatActivity() {
     // ── 来自 game_core 库 ──
     private external fun nativeGetAmmo(): Int
     private external fun nativeShoot()
+    private external fun nativeNoteClick(prov: Int)
     private external fun nativeReload()
 
     // ── 来自 crc_checker 库（返回 true 表示未篡改）──
@@ -257,7 +258,9 @@ class MainActivity : AppCompatActivity() {
 
         // 监听器要留引用：一是为了在里面算调用来源，二是为了把它纳入 ArtMethod 监控
         val shootListener = View.OnClickListener {
-            runCatching { nativeNoteAction(provenanceOfCurrentStack()) }
+            val prov = provenanceOfCurrentStack()
+            runCatching { nativeNoteAction(prov) }
+            runCatching { nativeNoteClick(prov) }     // 看门狗要求 shots <= clicks
             nativeShoot()
             updateAmmoDisplay()
         }

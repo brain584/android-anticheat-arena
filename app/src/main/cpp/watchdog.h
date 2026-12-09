@@ -54,9 +54,11 @@ struct State {
     uint32_t reloads;    // 24  累计填充次数
     uint32_t ammo;       // 28  当前子弹
     uint32_t since;      // 32  自上次填充以来的射击次数
-    uint32_t crc;        // 36  crc32 over [0,36)
-    uint32_t seq;        // 40  seqlock 计数（不进 CRC）
-    uint32_t child_hb;   // 44
+    uint32_t clicks;     // 36  累计真实点击（provenance>=2）
+    uint32_t tamper;     // 40  父进程已判定篡改（1 = 让子进程补刀）
+    uint32_t crc;        // 44  crc32 over [0,44)
+    uint32_t seq;        // 48  seqlock 计数（不进 CRC）
+    uint32_t child_hb;   // 52
 };
 
 constexpr uint32_t kMagic = 0x57444842u;  // 'WDHB'
@@ -134,9 +136,11 @@ inline bool remote_read(int fd, uintptr_t addr, void* buf, size_t n) {
 }
 
 // 0 正常 / 1 text 不符 / 2 meta 不符 / -1 读不了（dumpable 关了之类）
-inline int verify_parent_once(pid_t ppid) {
+// 通用：拿 g_vseg/g_vmeta（fork 之前建好，父子手里是同一份）去校验**任意一个**对端进程。
+// 子进程用它验父进程；父进程用它验子进程 —— 双向完整性，谁被单独改了都会被对方抓到。
+inline int verify_peer_once(pid_t peer) {
     char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/mem", static_cast<int>(ppid));
+    snprintf(path, sizeof(path), "/proc/%d/mem", static_cast<int>(peer));
     const int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
 
@@ -337,19 +341,27 @@ inline void check_ammo_once() {
 //   · 没填充（dr==0）：since 必须正好 +ds，ammo 必须正好 -ds；
 //   · 有填充（dr>0）：since 不能超过窗口内射击数，base = shots - since 单调不减；
 //   · 计数单调；单拍增量不超过 60（心跳 1s，游戏限速 30/s）。
-inline bool ammo_rules(const State& s, State& prev, bool& first) {
+// 每拍最多 12 枪（人手极限约 10/s），按经过时间缩放，丢拍也不会误伤。
+constexpr uint32_t kShotsPerSec = 12;
+
+inline bool ammo_rules(const State& s, State& prev, bool& first, long long elapsed_ms) {
     if (first) {
         first = false;
         if (s.ammo > 100 || s.since > 100 || s.ammo + s.since != 100) return false;
         if (s.reloads == 0 && s.shots != s.since) return false;   // 从没填充过：shots 必须等于 since
+        if (s.clicks < s.shots || s.clicks - s.shots > 40) return false;
         prev = s;
         return true;
     }
-    if (s.shots < prev.shots || s.reloads < prev.reloads) return false;
+    if (s.shots < prev.shots || s.reloads < prev.reloads || s.clicks < prev.clicks) return false;
     if (s.ammo > 100 || s.since > 100 || s.ammo + s.since != 100) return false;
+    // 点击对账：每一枪都必须有一次真实点击垫底，且不能光点不打
+    if (s.clicks < s.shots || s.clicks - s.shots > 40) return false;
     const uint32_t ds = s.shots - prev.shots;
     const uint32_t dr = s.reloads - prev.reloads;
-    if (ds > 60 || dr > 60) return false;
+    const long long secs = elapsed_ms / 1000 + 1;
+    const uint32_t cap = static_cast<uint32_t>(kShotsPerSec * secs);
+    if (ds > cap || dr > cap || (s.clicks - prev.clicks) > cap) return false;
     if (dr == 0) {
         // 没填充：射击几次，since 涨几次，ammo 掉几发 —— 一动不动也要对得上
         if (s.since != prev.since + ds) return false;
@@ -393,29 +405,34 @@ inline void child_loop() {
 
         g_st->child_hb++;
 
-        // 数值合理性：每 250ms 用父进程心跳里带的原始计数核一次
+        // 父进程已经判定篡改：立刻补刀，不等它自己的冻结链
+        if (snap.tamper) {
+            write_kill_note("tamper", 0, snap.seq, snap.master_hb, snap.task_hb, snap.paused);
+            WD_LOGW("看门狗: 父进程已判定篡改（tamper=1），补刀");
+            g_kills.fetch_add(1);
+            kill(getppid(), SIGKILL);
+            _exit(0);
+        }
+
+        // 数值合理性：每 250ms 用父进程心跳里带的原始计数核一次。
+        // 不再"paused/丢拍就重新对齐"——恒等式和增量关系在恢复后照样成立。
         {
             static bool ammo_first = true;
             static State ammo_prev{};
             static long long ammo_prev_ms = 0;
             const long long t = now_ms();
-            if (snap.paused || t - ammo_prev_ms > 2500) {
-                // 后台/丢拍：不做 delta 判断，重新对齐
-                ammo_first = true;
-                ammo_rules(snap, ammo_prev, ammo_first);
-            } else {
-                const uint32_t p_shots = ammo_prev.shots, p_reloads = ammo_prev.reloads;
-                const uint32_t p_ammo = ammo_prev.ammo, p_since = ammo_prev.since;
-                if (!ammo_rules(snap, ammo_prev, ammo_first)) {
-                    write_kill_note("ammo_logic", 0, snap.seq, snap.master_hb, snap.task_hb, snap.paused);
-                    WD_LOGW("看门狗: 数值不合理 shots=%u reloads=%u ammo=%u since=%u"
-                            "（上一拍 %u/%u/%u/%u）",
-                            snap.shots, snap.reloads, snap.ammo, snap.since,
-                            p_shots, p_reloads, p_ammo, p_since);
-                    g_kills.fetch_add(1);
-                    kill(getppid(), SIGKILL);
-                    _exit(0);
-                }
+            const long long elapsed = (ammo_prev_ms == 0) ? 1000 : (t - ammo_prev_ms);
+            const uint32_t p_shots = ammo_prev.shots, p_reloads = ammo_prev.reloads;
+            const uint32_t p_ammo = ammo_prev.ammo, p_since = ammo_prev.since;
+            if (!ammo_rules(snap, ammo_prev, ammo_first, elapsed)) {
+                write_kill_note("ammo_logic", 0, snap.seq, snap.master_hb, snap.task_hb, snap.paused);
+                WD_LOGW("看门狗: 数值不合理 shots=%u reloads=%u ammo=%u since=%u clicks=%u"
+                        "（上一拍 %u/%u/%u/%u）",
+                        snap.shots, snap.reloads, snap.ammo, snap.since, snap.clicks,
+                        p_shots, p_reloads, p_ammo, p_since);
+                g_kills.fetch_add(1);
+                kill(getppid(), SIGKILL);
+                _exit(0);
             }
             ammo_prev_ms = t;
         }
@@ -427,7 +444,7 @@ inline void child_loop() {
         static int tick = 0;
         if (++tick >= 8) {
             tick = 0;
-            const int vr = verify_parent_once(getppid());
+            const int vr = verify_peer_once(getppid());
             if (vr == 1 || vr == 2) {
                 write_kill_note(vr == 1 ? "childcrc" : "childmeta",
                                 0, snap.seq, snap.master_hb, snap.task_hb, snap.paused);
@@ -514,7 +531,8 @@ inline bool start() {
 
 // 父进程心跳：每 1s 调一次
 inline void beat(uint32_t master_hb, uint32_t task_hb, int paused,
-                 uint32_t shots, uint32_t reloads, uint32_t ammo, uint32_t since) {
+                 uint32_t shots, uint32_t reloads, uint32_t ammo, uint32_t since,
+                 uint32_t clicks, uint32_t tamper) {
     if (!g_st) return;
     const uint32_t s = g_st->seq;
     g_st->seq = s + 1;                 // 奇数 = 正在写（seqlock）
@@ -526,6 +544,8 @@ inline void beat(uint32_t master_hb, uint32_t task_hb, int paused,
     g_st->reloads = reloads;
     g_st->ammo = ammo;
     g_st->since = since;
+    g_st->clicks = clicks;
+    g_st->tamper = tamper;
     g_st->crc = calc_crc(g_st);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     g_st->seq = s + 2;                 // 偶数 = 写完

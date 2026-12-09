@@ -102,6 +102,25 @@ __attribute__((used, aligned(4096), section(".bss.gcdecoy")))
 unsigned char g_decoy[4096];
 
 std::atomic<int>  g_tamper{0};
+std::atomic<uint32_t> g_clicks_total{0};   // 累计真实点击（provenance>=2）
+
+// 【v35】篡改一旦发生，就地移交判决：置位 + 直接调 anticheat 的 ac_report(4)。
+// 以前只置位，等检测线程 500ms 后轮询发现——前台门控一关就没人读，数据停了也不判。
+static void report_tamper(const char* why) {
+    static std::atomic<bool> done{false};
+    g_tamper.store(1, std::memory_order_relaxed);
+    if (done.exchange(true)) return;
+    LOGW("篡改：%s（就地移交判决）", why ? why : "?");
+    typedef void (*Fn)(int);
+    static Fn fn = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        void* h = dlopen("libanticheat_detector.so", RTLD_NOW | RTLD_NOLOAD);
+        if (h) fn = reinterpret_cast<Fn>(dlsym(h, "ac_report"));
+    }
+    if (fn) fn(4);
+}
 std::atomic<int>  g_auto{0};        // 行为像脚本（间隔过于规律 / 补弹紧跟射击）
 std::atomic<int>  g_origin{0};      // 调用来源不可信（没经过 View 的点击链）
 
@@ -217,7 +236,7 @@ bool entry_ok(const char* what) {
     if (tid != (long)getpid()) {
         LOGW("%s 从非主线程调用（tid=%ld pid=%d）—— UI 点击只可能发生在主线程",
              what, tid, (int)getpid());
-        g_tamper.store(1);
+        report_tamper(__func__);
         return false;
     }
     const long long now = now_ms2();
@@ -231,7 +250,7 @@ bool entry_ok(const char* what) {
             LOGW("%s 调用频率异常：1 秒内超过 %d 次（人类点击约 10 次/秒）",
                  what, kMaxMutationsPerSec);
         }
-        g_tamper.store(1);
+        report_tamper(__func__);
         return false;
     }
     return true;
@@ -322,12 +341,12 @@ void store_impl(int a) {
     // 和下面的令牌是两层：令牌防"入口被调"，返回地址防"令牌被置 1 之后仍从外部调"。
     // 注意：拦不住"跳到本函数中间绕过入口"—— 那种情况由状态机（expect）兜。
     if (!ret_in_own_lib(__builtin_return_address(0))) {
-        g_tamper.store(1);
+        report_tamper(__func__);
         LOGW("非法写入：store_impl 返回地址不在本库（外部直调）");
         return;
     }
     if (g_impl_ok.exchange(0) != 1) {
-        g_tamper.store(1);
+        report_tamper(__func__);
         LOGW("非法写入：直调 store_impl（绕过 setter 调用点校验），判定篡改");
         return;
     }
@@ -397,13 +416,13 @@ void store(int a) {
     const bool own = ret_in_own_lib(__builtin_return_address(0));
     const bool from_jni = ret_in_our_jni(__builtin_return_address(0));
     if (!ticketed || !own || !from_jni) {
-        g_tamper.store(1);
+        report_tamper(__func__);
         LOGW("非法 setter 调用（ticket=%d own=%d fromJni=%d ret=%p），判定篡改",
              (int)ticketed, (int)own, (int)from_jni, __builtin_return_address(0));
         return;                     // 校验不过就不再往下写
     }
     if (a < 0 || a > kMaxAmmo) {
-        g_tamper.store(1);
+        report_tamper(__func__);
         LOGW("setter 收到越界值 %d（上限 %d），判定篡改", a, kMaxAmmo);
         return;
     }
@@ -420,7 +439,7 @@ bool authority_step(ammoauth::Op op, int a, uint32_t* result = nullptr) {
                                          g_since_reload.load(), next_ammo, next_since);
     g_wait_ns += now_ns() - start;
     if (!ok) {
-        g_tamper.store(1);
+        report_tamper(__func__);
         LOGW("独立弹药账本拒绝操作或通信失效 op=%u", unsigned(op));
         return false;
     }
@@ -430,15 +449,15 @@ bool authority_step(ammoauth::Op op, int a, uint32_t* result = nullptr) {
 }
 
 bool load(int* out) {
-    if (guard_crc() != g_st.guard)      { g_tamper.store(1); return false; }
+    if (guard_crc() != g_st.guard)      { report_tamper(__func__); return false; }
     const int a = static_cast<int>(g_st.enc ^ g_st.k1);
-    if (g_st.sh != ~(static_cast<uint32_t>(a) ^ g_st.k2)) { g_tamper.store(1); return false; }
-    if (a < 0 || a > kMaxAmmo)          { g_tamper.store(1); return false; }
+    if (g_st.sh != ~(static_cast<uint32_t>(a) ^ g_st.k2)) { report_tamper(__func__); return false; }
+    if (a < 0 || a > kMaxAmmo)          { report_tamper(__func__); return false; }
     // 镜像必须和主状态一致（只改 .gcstate 一处会在这里露馅）
     if (g_ma.g != crcm::crc32_of(&g_ma, 4) ||
-        static_cast<int>(g_ma.v ^ mirror_ka()) != a) { g_tamper.store(1); return false; }
+        static_cast<int>(g_ma.v ^ mirror_ka()) != a) { report_tamper(__func__); return false; }
     if (g_mb.g != crcm::crc32_of(&g_mb, 4) ||
-        static_cast<int>(~g_mb.v ^ mirror_kb()) != a) { g_tamper.store(1); return false; }
+        static_cast<int>(~g_mb.v ^ mirror_kb()) != a) { report_tamper(__func__); return false; }
     if (!authority_step(ammoauth::Query, a)) return false;
     *out = a;
     return true;
@@ -484,7 +503,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
     if (!g_authority.start_at_library_load()) {
         LOGW("独立弹药账本启动失败，停用游戏数据，等待诊断目录就绪");
         g_authority_start_failed = 1;
-        g_tamper.store(1);
+        report_tamper(__func__);
         // Allow onCreate to supply filesDir and report reason=4. No local
         // initialization or gameplay fallback, and no authority restart.
         return JNI_VERSION_1_6;
@@ -517,6 +536,13 @@ Java_com_example_crc_1test_MainActivity_nativeGetAmmo(JNIEnv* env, jobject thiz)
     return a;
 }
 
+// 真实点击垫底：看门狗要求 shots <= clicks，没点过不可能有射击
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_crc_1test_MainActivity_nativeNoteClick(JNIEnv*, jobject, jint prov) {
+    if (frozen() || prov < 2) return;      // 只认真实点击（>= performClick）
+    g_clicks_total.fetch_add(1);
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_example_crc_1test_MainActivity_nativeNoteAction(JNIEnv*, jobject, jint prov) {
     gc_note_action((int)prov);
@@ -535,7 +561,7 @@ Java_com_example_crc_1test_MainActivity_nativeShoot(JNIEnv* env, jobject thiz) {
         DataLock lk(g_data_mu);
         okdata = !g_tamper.load() && load(&a);
         if (okdata && a != expect_get()) {
-            g_tamper.store(1);
+            report_tamper(__func__);
             LOGW("射击前发现数值跳变：当前 %d，合法状态应为 %d", a, expect_get());
             okdata = false;
         }
@@ -580,7 +606,7 @@ Java_com_example_crc_1test_MainActivity_nativeReload(JNIEnv* env, jobject thiz) 
         DataLock lk(g_data_mu);
         const bool okdata = !g_tamper.load() && load(&a) && a == expect_get();
         if (!okdata) {
-            g_tamper.store(1);
+            report_tamper(__func__);
             LOGW("填充前发现数值跳变：当前 %d，合法状态应为 %d，拒绝填充", a, expect_get());
             sample_game(perf::kReload, t0, wait0);
             return;
@@ -623,7 +649,8 @@ extern "C" __attribute__((visibility("default")))
 // 给看门狗心跳用的数值快照：累计射击/累计填充/当前子弹/since。
 // 只做本地解码（不查账本），因为这是 1s 一次的心跳路径，不能被 IPC 拖住。
 extern "C" __attribute__((visibility("default")))
-void gc_counters(uint32_t* shots, uint32_t* reloads, uint32_t* ammo, uint32_t* since) {
+void gc_counters(uint32_t* shots, uint32_t* reloads, uint32_t* ammo, uint32_t* since,
+                 uint32_t* clicks) {
     std::lock_guard<std::mutex> lk(g_data_mu);
     int a = -1;
     if (guard_crc() == g_st.guard) a = static_cast<int>(g_st.enc ^ g_st.k1);
@@ -631,6 +658,7 @@ void gc_counters(uint32_t* shots, uint32_t* reloads, uint32_t* ammo, uint32_t* s
     if (reloads) *reloads = g_reloads_total.load();
     if (ammo)    *ammo    = static_cast<uint32_t>(a);
     if (since)   *since   = g_since_reload.load();
+    if (clicks)  *clicks  = g_clicks_total.load();
 }
 
 int gc_check_data(void) {
@@ -644,7 +672,7 @@ int gc_check_data(void) {
         const int exp = expect_get();
         if (a != exp) {
             // 三重编码自洽、但状态不是"射击/填充推出来的" → 改的是初值或用原语直接写
-            g_tamper.store(1);
+            report_tamper(__func__);
             LOGW("数值跳变：当前 %d，合法状态应为 %d（没有射击/填充却变了）", a, exp);
             return 1;
         }

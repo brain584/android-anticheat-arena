@@ -164,13 +164,15 @@ void report(jint reason) {
     // 注意：这里必须把看门狗的 paused 清掉，否则"后台被冻结"的门控会让
     // 看门狗以为我们是正常切后台，不去收尾。
     if (g_wd_started.load()) {
-        uint32_t c_shots = 0, c_reloads = 0, c_ammo = 100, c_since = 0;
+        uint32_t c_shots = 0, c_reloads = 0, c_ammo = 100, c_since = 0, c_clicks = 0;
         {
-            typedef void (*CntFn)(uint32_t*, uint32_t*, uint32_t*, uint32_t*);
+            typedef void (*CntFn)(uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*);
             static CntFn cnt = reinterpret_cast<CntFn>(gc_sym("gc_counters"));
-            if (cnt) cnt(&c_shots, &c_reloads, &c_ammo, &c_since);
+            if (cnt) cnt(&c_shots, &c_reloads, &c_ammo, &c_since, &c_clicks);
         }
-        wd::beat(g_master_hb.load(), g_task_hb.load(), 0, c_shots, c_reloads, c_ammo, c_since);
+        // tamper=1：让看门狗立刻补刀，不等我们自己的 800ms+3s 冻结链
+        wd::beat(g_master_hb.load(), g_task_hb.load(), 0,
+                 c_shots, c_reloads, c_ammo, c_since, c_clicks, 1);
     }
     // 冻结链最后是 SIGKILL（acfreeze 里的定时器），也落一条，便于事后分析
     wd::write_kill_note("cheat", 0, wd::g_st ? wd::g_st->seq : 0,
@@ -846,6 +848,11 @@ __attribute__((constructor)) void install_dumpable_guard() {
 
 } // namespace
 
+// 供 game_core 调用的"就地判决"入口：任何库发现篡改都能立刻上报，
+// 不用等检测线程 500ms 轮询（那条路还被前台门控挡着）。
+extern "C" __attribute__((visibility("default")))
+void ac_report(jint reason) { report(static_cast<jint>(reason)); }
+
 extern "C" {
 
 /**
@@ -926,6 +933,7 @@ Java_com_example_crc_1test_MainActivity_nativeStartDetector(JNIEnv*, jobject) {
         long long last_relro = 0;                // RELRO 基线（500ms）
         long long last_jm = 0;                   // Java 方法 ArtMethod 检查（500ms）
         int       last_child_hb = -1;            // 校验子进程心跳
+        long long last_child_verify = 0;         // 反向校验子进程 text/meta 的时间
         long long last_child_ms = 0;
         long long first_hit_ms = 0;
         unsigned long long seen_gen = g_gen.load();
@@ -1138,6 +1146,21 @@ Java_com_example_crc_1test_MainActivity_nativeStartDetector(JNIEnv*, jobject) {
                 }
             }
 
+            // 1.895) 反向校验看门狗：子进程的 text/meta 必须和 fork 时刻一致。
+            // 它挡的是"只改子进程"——比如把 ammo_rules 改成恒真。
+            // 父子互为见证：改父进程被子进程抓，改子进程被父进程抓，两边都改则
+            // 两边都和 fork 时刻的 .crcmeta 对不上，照样被抓。
+            if (wd::g_child > 0 && now - last_child_verify >= 2000) {
+                last_child_verify = now;
+                const int vr = wd::verify_peer_once((pid_t)wd::g_child);
+                if (vr == 1 || vr == 2) {
+                    set_detail("看门狗子进程的 %s 与 fork 时刻不一致（被改）",
+                               vr == 1 ? "text" : ".crcmeta");
+                    LOGW("==> %s", g_detail);
+                    report(kReasonWatchdog);
+                }
+            }
+
             // 1.9) Java 侧回传心跳
             if (g_monitor_on.load() && g_java_seen.load() &&
                 now - g_java_last_ms.load() > 2000) {
@@ -1226,14 +1249,15 @@ Java_com_example_crc_1test_MainActivity_nativeStartDetector(JNIEnv*, jobject) {
                     if (g_stop.load()) break;
                     g_master_hb.fetch_add(1);
                     g_last_master_ms.store(now_ms());
-                    uint32_t c_shots = 0, c_reloads = 0, c_ammo = 100, c_since = 0;
+                    uint32_t c_shots = 0, c_reloads = 0, c_ammo = 100, c_since = 0, c_clicks = 0;
                     {
-                        typedef void (*CntFn)(uint32_t*, uint32_t*, uint32_t*, uint32_t*);
+                        typedef void (*CntFn)(uint32_t*, uint32_t*, uint32_t*, uint32_t*, uint32_t*);
                         static CntFn cnt = reinterpret_cast<CntFn>(gc_sym("gc_counters"));
-                        if (cnt) cnt(&c_shots, &c_reloads, &c_ammo, &c_since);
+                        if (cnt) cnt(&c_shots, &c_reloads, &c_ammo, &c_since, &c_clicks);
                     }
                     wd::beat(g_master_hb.load(), g_task_hb.load(), g_monitor_on.load() ? 0 : 1,
-                             c_shots, c_reloads, c_ammo, c_since);
+                             c_shots, c_reloads, c_ammo, c_since, c_clicks,
+                             g_reason.load() != kReasonNone ? 1u : 0u);
                     const unsigned t = g_task_hb.load();
                     if (g_monitor_on.load() && !g_burst_active.load()) {
                         if (t == last_task) {
