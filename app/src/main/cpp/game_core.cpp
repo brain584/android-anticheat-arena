@@ -42,8 +42,15 @@ struct GcState {
 };
 
 // 单独一个段，别和别的全局挤在一页上（后面要把这一页整页丢掉当诱饵）
-__attribute__((used, section(".gcstate")))
-GcState g_st = {0, 0, 0, 0, 0, 0};
+// 【v33】整页独占：.gcstate 对齐到 4KB 且凑满一页，这样可以对这一页单独 mprotect(PROT_READ)。
+// 攻击者用 /proc/pid/mem 写会拿到 EFAULT；进程内 CPU 写会触发 SIGSEGV，能直接拿到写者 PC。
+struct GcStatePage {
+    GcState st;
+    uint8_t pad[4096 - sizeof(GcState)];
+};
+__attribute__((used, section(".gcstate"), aligned(4096)))
+GcStatePage g_page = {};
+#define g_st (g_page.st)
 
 // ── 子弹字段的两份独立镜像（v28）──
 // 和 .gcstate 用不同的编码和不同的 CRC，任何"只改一处"的写法都会和另外两处对不上。
@@ -56,6 +63,8 @@ Mirror g_mb = {0, 0};
 // 共享页：父进程每次写弹药状态时在同一段 seqlock 里更新，看门狗子进程校验
 static ammo::Pub* g_pub = nullptr;
 std::atomic<uint32_t> g_since_reload{0};    // 不变式：ammo + since_reload == 100
+std::atomic<uint32_t> g_shots_total{0};     // 累计射击次数（跨填充不清零）
+std::atomic<uint32_t> g_reloads_total{0};   // 累计填充次数
 
 inline uint32_t mirror_ka() { return g_st.k1 ^ ammo::kSaltA; }
 inline uint32_t mirror_kb() { return g_st.k2 ^ ammo::kSaltB; }
@@ -75,6 +84,10 @@ static void pub_init() {
 
 extern "C" __attribute__((visibility("default")))
 void* gc_ammo_pub() { return g_pub; }
+
+// 给反作弊装 SIGSEGV 用：这一页就是 .gcstate（整页独占、平时只读）
+extern "C" __attribute__((visibility("default")))
+void* gc_state_addr() { return &g_page; }
 
 // 库内诱饵页：页对齐、独占一页。运行期由 page_canary 挂载（MADV_DONTNEED 后本进程永不访问），
 // 这样"按模块搜索"的工具扫 libgame_core 的 rw 段也必然踩到它。
@@ -318,6 +331,8 @@ void store_impl(int a) {
         LOGW("非法写入：直调 store_impl（绕过 setter 调用点校验），判定篡改");
         return;
     }
+    // 页保护：平时只读，写之前临时放开（写窗口只有微秒级）
+    const bool rw = (mprotect(&g_page, 4096, PROT_READ | PROT_WRITE) == 0);
     // seqlock：子进程要么看到旧的一整套，要么看到新的一整套
     if (g_pub) g_pub->seq = g_pub->seq + 1;          // 偶数→奇数
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -335,6 +350,7 @@ void store_impl(int a) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         g_pub->seq = g_pub->seq + 1;                 // 奇数→偶数
     }
+    if (rw) mprotect(&g_page, 4096, PROT_READ);
 }
 
 // ── 只有 nativeShoot / nativeReload 能调 store() ──
@@ -529,6 +545,7 @@ Java_com_example_crc_1test_MainActivity_nativeShoot(JNIEnv* env, jobject thiz) {
                 okdata = false;
             } else {
                 g_store_ticket.store(1);
+                g_shots_total.fetch_add(1);
                 store(static_cast<int>(committed));
                 expect_set(static_cast<int>(committed));
                 okdata = !g_tamper.load();
@@ -574,6 +591,7 @@ Java_com_example_crc_1test_MainActivity_nativeReload(JNIEnv* env, jobject thiz) 
             return;
         }
         g_store_ticket.store(1);
+        g_reloads_total.fetch_add(1);
         store(static_cast<int>(committed));
         expect_set(static_cast<int>(committed));
         if (g_tamper.load()) {
@@ -601,6 +619,20 @@ extern "C" __attribute__((visibility("default")))
 void gc_note_action_jni(int prov) { gc_note_action(prov); }
 
 extern "C" __attribute__((visibility("default")))
+
+// 给看门狗心跳用的数值快照：累计射击/累计填充/当前子弹/since。
+// 只做本地解码（不查账本），因为这是 1s 一次的心跳路径，不能被 IPC 拖住。
+extern "C" __attribute__((visibility("default")))
+void gc_counters(uint32_t* shots, uint32_t* reloads, uint32_t* ammo, uint32_t* since) {
+    std::lock_guard<std::mutex> lk(g_data_mu);
+    int a = -1;
+    if (guard_crc() == g_st.guard) a = static_cast<int>(g_st.enc ^ g_st.k1);
+    if (shots)   *shots   = g_shots_total.load();
+    if (reloads) *reloads = g_reloads_total.load();
+    if (ammo)    *ammo    = static_cast<uint32_t>(a);
+    if (since)   *since   = g_since_reload.load();
+}
+
 int gc_check_data(void) {
     // 【v26】以前 g_tamper 只写不读 —— setter 调用点校验 / 非主线程调用 / 调用频率
     // 这些判据设了标志却没人看，等于全废。这里统一收口。

@@ -50,9 +50,13 @@ struct State {
     uint32_t master_hb;  //  8
     uint32_t task_hb;    // 12
     uint32_t paused;     // 16
-    uint32_t crc;        // 20  crc32 over [0,20)
-    uint32_t seq;        // 24  seqlock 计数（不进 CRC）
-    uint32_t child_hb;   // 28
+    uint32_t shots;      // 20  累计射击次数
+    uint32_t reloads;    // 24  累计填充次数
+    uint32_t ammo;       // 28  当前子弹
+    uint32_t since;      // 32  自上次填充以来的射击次数
+    uint32_t crc;        // 36  crc32 over [0,36)
+    uint32_t seq;        // 40  seqlock 计数（不进 CRC）
+    uint32_t child_hb;   // 44
 };
 
 constexpr uint32_t kMagic = 0x57444842u;  // 'WDHB'
@@ -328,6 +332,36 @@ inline void check_ammo_once() {
     _exit(0);
 }
 
+// 数值合理性：不仅核"变了要合理"，也核"没变也要合理"。
+//   · ammo + since == 100 是游戏规则本身；
+//   · 没填充（dr==0）：since 必须正好 +ds，ammo 必须正好 -ds；
+//   · 有填充（dr>0）：since 不能超过窗口内射击数，base = shots - since 单调不减；
+//   · 计数单调；单拍增量不超过 60（心跳 1s，游戏限速 30/s）。
+inline bool ammo_rules(const State& s, State& prev, bool& first) {
+    if (first) {
+        first = false;
+        if (s.ammo > 100 || s.since > 100 || s.ammo + s.since != 100) return false;
+        if (s.reloads == 0 && s.shots != s.since) return false;   // 从没填充过：shots 必须等于 since
+        prev = s;
+        return true;
+    }
+    if (s.shots < prev.shots || s.reloads < prev.reloads) return false;
+    if (s.ammo > 100 || s.since > 100 || s.ammo + s.since != 100) return false;
+    const uint32_t ds = s.shots - prev.shots;
+    const uint32_t dr = s.reloads - prev.reloads;
+    if (ds > 60 || dr > 60) return false;
+    if (dr == 0) {
+        // 没填充：射击几次，since 涨几次，ammo 掉几发 —— 一动不动也要对得上
+        if (s.since != prev.since + ds) return false;
+        if (s.ammo != prev.ammo - ds) return false;
+    } else {
+        if (s.since > ds) return false;
+        if (s.shots - s.since < prev.shots - prev.since) return false;
+    }
+    prev = s;
+    return true;
+}
+
 // 子进程主循环：只碰共享页 + 信号，不做内存分配。
 // 读取用 seqlock（seq 奇数=正在写），避免"读到写了一半的状态"误杀父进程。
 inline void child_loop() {
@@ -358,6 +392,33 @@ inline void child_loop() {
         }
 
         g_st->child_hb++;
+
+        // 数值合理性：每 250ms 用父进程心跳里带的原始计数核一次
+        {
+            static bool ammo_first = true;
+            static State ammo_prev{};
+            static long long ammo_prev_ms = 0;
+            const long long t = now_ms();
+            if (snap.paused || t - ammo_prev_ms > 2500) {
+                // 后台/丢拍：不做 delta 判断，重新对齐
+                ammo_first = true;
+                ammo_rules(snap, ammo_prev, ammo_first);
+            } else {
+                const uint32_t p_shots = ammo_prev.shots, p_reloads = ammo_prev.reloads;
+                const uint32_t p_ammo = ammo_prev.ammo, p_since = ammo_prev.since;
+                if (!ammo_rules(snap, ammo_prev, ammo_first)) {
+                    write_kill_note("ammo_logic", 0, snap.seq, snap.master_hb, snap.task_hb, snap.paused);
+                    WD_LOGW("看门狗: 数值不合理 shots=%u reloads=%u ammo=%u since=%u"
+                            "（上一拍 %u/%u/%u/%u）",
+                            snap.shots, snap.reloads, snap.ammo, snap.since,
+                            p_shots, p_reloads, p_ammo, p_since);
+                    g_kills.fetch_add(1);
+                    kill(getppid(), SIGKILL);
+                    _exit(0);
+                }
+            }
+            ammo_prev_ms = t;
+        }
 
         // 子弹字段：每拍（250ms）比一次
         check_ammo_once();
@@ -452,7 +513,8 @@ inline bool start() {
 }
 
 // 父进程心跳：每 1s 调一次
-inline void beat(uint32_t master_hb, uint32_t task_hb, int paused) {
+inline void beat(uint32_t master_hb, uint32_t task_hb, int paused,
+                 uint32_t shots, uint32_t reloads, uint32_t ammo, uint32_t since) {
     if (!g_st) return;
     const uint32_t s = g_st->seq;
     g_st->seq = s + 1;                 // 奇数 = 正在写（seqlock）
@@ -460,6 +522,10 @@ inline void beat(uint32_t master_hb, uint32_t task_hb, int paused) {
     g_st->master_hb = master_hb;
     g_st->task_hb = task_hb;
     g_st->paused = paused ? 1u : 0u;
+    g_st->shots = shots;
+    g_st->reloads = reloads;
+    g_st->ammo = ammo;
+    g_st->since = since;
     g_st->crc = calc_crc(g_st);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     g_st->seq = s + 2;                 // 偶数 = 写完

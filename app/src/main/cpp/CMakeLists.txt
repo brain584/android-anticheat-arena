@@ -22,6 +22,11 @@ foreach(t crc_checker game_core anticheat_detector)
     set_target_properties(${t} PROPERTIES
             CXX_STANDARD 17
             CXX_STANDARD_REQUIRED ON)
+    # 指令保护：BTI（间接跳转目标必须 bti 开头）+ PAC（返回地址签名）。
+    # 对"把跳转写到函数中间"的 inline hook 是硬件级约束：不按规范落地就 SIGILL。
+    if (ANDROID_ABI STREQUAL "arm64-v8a")
+        target_compile_options(${t} PRIVATE -mbranch-protection=standard)
+    endif()
 endforeach()
 
 # ac_probe 是注入实验用的探针库（本质上是后门），2026-11 起不再参与构建。

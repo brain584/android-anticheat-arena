@@ -26,6 +26,8 @@
 #include <dirent.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/mman.h>
+#include <ucontext.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -151,6 +153,8 @@ inline long long now_ms() {
                std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+void* gc_sym(const char* name);   // 定义在下面
+
 void report(jint reason) {
     jint expected = kReasonNone;
     if (g_reason.compare_exchange_strong(expected, reason)) {
@@ -160,7 +164,13 @@ void report(jint reason) {
     // 注意：这里必须把看门狗的 paused 清掉，否则"后台被冻结"的门控会让
     // 看门狗以为我们是正常切后台，不去收尾。
     if (g_wd_started.load()) {
-        wd::beat(g_master_hb.load(), g_task_hb.load(), 0);
+        uint32_t c_shots = 0, c_reloads = 0, c_ammo = 100, c_since = 0;
+        {
+            typedef void (*CntFn)(uint32_t*, uint32_t*, uint32_t*, uint32_t*);
+            static CntFn cnt = reinterpret_cast<CntFn>(gc_sym("gc_counters"));
+            if (cnt) cnt(&c_shots, &c_reloads, &c_ammo, &c_since);
+        }
+        wd::beat(g_master_hb.load(), g_task_hb.load(), 0, c_shots, c_reloads, c_ammo, c_since);
     }
     // 冻结链最后是 SIGKILL（acfreeze 里的定时器），也落一条，便于事后分析
     wd::write_kill_note("cheat", 0, wd::g_st ? wd::g_st->seq : 0,
@@ -844,6 +854,47 @@ extern "C" {
  * 线程常驻，是否判定由 nativeResumeMonitor/nativePauseMonitor 控制
  * （只在应用处于前台时才判定挂起，避免把系统的后台冻结当成作弊）。
  */
+// ── .gcstate 页保护（v33）──
+// 这一页平时是 PROT_READ：
+//   · 外部 /proc/pid/mem 写 → 内核 GUP 要求 VM_WRITE，直接 EFAULT；
+//   · 进程内 CPU 写 → SIGSEGV，这里能从 ucontext 拿到写者 PC。
+// 合法写入只有 store_impl，它自己会临时放开再收回。
+static void* g_state_page = nullptr;
+
+static void on_state_segv(int sig, siginfo_t* si, void* uc) {
+    const uintptr_t a = si ? (uintptr_t)si->si_addr : 0;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(g_state_page);
+    if (g_state_page && a >= base && a < base + 4096) {
+        uintptr_t pc = 0;
+        auto* u = reinterpret_cast<ucontext_t*>(uc);
+        if (u) pc = (uintptr_t)u->uc_mcontext.pc;
+        set_detail("外部写入 .gcstate（PC=%#lx，不在本库写入路径内）",
+                   static_cast<unsigned long>(pc));
+        LOGW("==> %s", g_detail);
+        report(kReasonData);
+        // 放开页面让出错指令重试：进程已进入冻结链，活不过接下来这几秒
+        mprotect(g_state_page, 4096, PROT_READ | PROT_WRITE);
+        return;
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void install_state_guard() {
+    typedef void* (*Fn)(void);
+    Fn fn = reinterpret_cast<Fn>(gc_sym("gc_state_addr"));
+    if (!fn) return;
+    g_state_page = fn();
+    if (!g_state_page) return;
+    struct sigaction sa{};
+    sa.sa_sigaction = on_state_segv;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    mprotect(g_state_page, 4096, PROT_READ);
+    LOGI("页保护: .gcstate @%p 已置只读", g_state_page);
+}
+
 JNIEXPORT void JNICALL
 Java_com_example_crc_1test_MainActivity_nativeStartDetector(JNIEnv*, jobject) {
     bool expected = false;
@@ -857,6 +908,8 @@ Java_com_example_crc_1test_MainActivity_nativeStartDetector(JNIEnv*, jobject) {
     // SIGSTOP/SIGTSTP 无法被捕获（内核特例：不投递给任何 handler），
     // 这里装上 handler 只在「挂起是由其他路径（如 SIGTSTP 被排空）」时有效，
     // 作为辅助信号，不作为主要判据。SIGKILL 拦不住，也不需要。
+    install_state_guard();
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = stop_signal_handler;
@@ -1173,7 +1226,14 @@ Java_com_example_crc_1test_MainActivity_nativeStartDetector(JNIEnv*, jobject) {
                     if (g_stop.load()) break;
                     g_master_hb.fetch_add(1);
                     g_last_master_ms.store(now_ms());
-                    wd::beat(g_master_hb.load(), g_task_hb.load(), g_monitor_on.load() ? 0 : 1);
+                    uint32_t c_shots = 0, c_reloads = 0, c_ammo = 100, c_since = 0;
+                    {
+                        typedef void (*CntFn)(uint32_t*, uint32_t*, uint32_t*, uint32_t*);
+                        static CntFn cnt = reinterpret_cast<CntFn>(gc_sym("gc_counters"));
+                        if (cnt) cnt(&c_shots, &c_reloads, &c_ammo, &c_since);
+                    }
+                    wd::beat(g_master_hb.load(), g_task_hb.load(), g_monitor_on.load() ? 0 : 1,
+                             c_shots, c_reloads, c_ammo, c_since);
                     const unsigned t = g_task_hb.load();
                     if (g_monitor_on.load() && !g_burst_active.load()) {
                         if (t == last_task) {
