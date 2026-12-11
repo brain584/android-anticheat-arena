@@ -952,6 +952,17 @@ Java_com_example_crc_1test_MainActivity_nativeStartDetector(JNIEnv*, jobject) {
             // 只在应用前台、且不在抓取窗口时判定。切后台（onPause）会把
             // g_monitor_on 置 false，期间系统冻结产生的巨大时间跳变因此被
             // 整段丢弃——否则任何应用切后台超过阈值都会被误判成「被挂起」。
+            // 子进程的判决：它会在共享页写 child_reason，然后等 2s 补刀。
+            // 这里必须**在门控之前**处理，否则后台/切前后台的瞬间收不到。
+            {
+                const uint32_t cr = wd::child_reason();
+                if (cr != 0 && g_reason.load() == kReasonNone) {
+                    set_detail("看门狗子进程判定异常（详情见 last_wd_kill.txt）");
+                    LOGW("==> %s", g_detail);
+                    report(kReasonWatchdog);
+                }
+            }
+
             const unsigned long long gen = g_gen.load();
             if (!g_monitor_on.load() || gen != seen_gen || g_burst_active.load()) {
                 if (gen != seen_gen) seen_gen = gen;

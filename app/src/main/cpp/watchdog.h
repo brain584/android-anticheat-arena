@@ -59,6 +59,7 @@ struct State {
     uint32_t crc;        // 44  crc32 over [0,44)
     uint32_t seq;        // 48  seqlock 计数（不进 CRC）
     uint32_t child_hb;   // 52
+    uint32_t child_reason; // 56 子进程的判决（让父进程弹窗，不进 CRC）
 };
 
 constexpr uint32_t kMagic = 0x57444842u;  // 'WDHB'
@@ -67,6 +68,18 @@ constexpr uint32_t kVer   = 1u;
 inline State* g_st = nullptr;
 inline pid_t  g_child = 0;
 inline std::atomic<int> g_kills{0};
+
+inline uint32_t child_reason() { return g_st ? g_st->child_reason : 0u; }
+
+// 【v36】子进程判定之前，先把原因写到共享页，让父进程弹窗；
+// 等父进程的 500ms 轮询 + 800ms 冻结宽限走完，再补刀。
+// 以前的教训：立刻 SIGKILL 会把弹窗掐死在 500ms 轮询之前，变成"直接闪退"。
+inline void child_kill_after(int seconds, uint32_t code) {
+    if (g_st) g_st->child_reason = code;
+    struct timespec ts{seconds, 0};
+    nanosleep(&ts, nullptr);
+    kill(getppid(), SIGKILL);
+}
 inline std::atomic<int> g_high_risk{0};
 
 // ── 被杀原因落盘 ──
@@ -332,7 +345,7 @@ inline void check_ammo_once() {
             (int)st_ok, (int)ma_ok, (int)mb_ok, (int)crc_ok,
             pub_ammo, v0, va, vb, pub_since);
     g_kills.fetch_add(1);
-    kill(getppid(), SIGKILL);
+    child_kill_after(2, 3);
     _exit(0);
 }
 
@@ -393,13 +406,13 @@ inline void child_loop() {
         if (snap.magic != kMagic || snap.ver != kVer) {
             write_kill_note("magic", 0, snap.seq, snap.master_hb, snap.task_hb, snap.paused);
             WD_LOGW("看门狗: 共享页魔数/版本被改，判定作弊");
-            kill(getppid(), SIGKILL);
+            child_kill_after(2, 3);
             _exit(0);
         }
         if (snap.crc != calc_crc(&snap)) {
             write_kill_note("crc", 0, snap.seq, snap.master_hb, snap.task_hb, snap.paused);
             WD_LOGW("看门狗: 共享状态 CRC 不符（有人改了心跳数据），判定作弊");
-            kill(getppid(), SIGKILL);
+            child_kill_after(2, 3);
             _exit(0);
         }
 
@@ -410,7 +423,7 @@ inline void child_loop() {
             write_kill_note("tamper", 0, snap.seq, snap.master_hb, snap.task_hb, snap.paused);
             WD_LOGW("看门狗: 父进程已判定篡改（tamper=1），补刀");
             g_kills.fetch_add(1);
-            kill(getppid(), SIGKILL);
+            child_kill_after(2, 3);
             _exit(0);
         }
 
@@ -431,7 +444,7 @@ inline void child_loop() {
                         snap.shots, snap.reloads, snap.ammo, snap.since, snap.clicks,
                         p_shots, p_reloads, p_ammo, p_since);
                 g_kills.fetch_add(1);
-                kill(getppid(), SIGKILL);
+                child_kill_after(2, 3);
                 _exit(0);
             }
             ammo_prev_ms = t;
@@ -451,7 +464,7 @@ inline void child_loop() {
                 WD_LOGW("看门狗: 父进程 %s 校验失败（vr=%d），判定作弊",
                         vr == 1 ? "text" : "meta", vr);
                 g_kills.fetch_add(1);
-                kill(getppid(), SIGKILL);
+                child_kill_after(2, 3);
                 _exit(0);
             }
         }
@@ -472,7 +485,7 @@ inline void child_loop() {
             write_kill_note("stall", age, snap.seq, snap.master_hb, snap.task_hb, snap.paused);
             WD_LOGW("看门狗: 父进程心跳停了 %lldms（>5000），触发反作弊", age);
             g_kills.fetch_add(1);
-            kill(getppid(), SIGKILL);
+            child_kill_after(2, 3);
             _exit(0);
         }
         if (age > 2000 && !warned) {
